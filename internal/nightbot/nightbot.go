@@ -1,7 +1,10 @@
 package nightbot
 
 import (
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
@@ -79,4 +82,75 @@ func ExtractSongs(q RawQueue, now time.Time) []Song {
 		}
 	}
 	return songs
+}
+
+// BaseURL ist die Nightbot-API-Basis; in Tests überschreibbar.
+var BaseURL = "https://api.nightbot.tv"
+
+var httpClient = &http.Client{Timeout: 30 * time.Second}
+
+// RateLimitError signalisiert eine 429-Antwort, damit der Poll-Loop backoffen kann.
+type RateLimitError struct{}
+
+func (e *RateLimitError) Error() string { return "rate limited" }
+
+func checkQueueResponse(resp *http.Response) error {
+	if resp.StatusCode == 429 {
+		return &RateLimitError{}
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("queue request failed: %d %s", resp.StatusCode, resp.Status)
+	}
+	return nil
+}
+
+// ResolveChannelID löst provider/username über den öffentlichen channels-Endpunkt
+// zur Channel-ID auf. 404 → "channel not found".
+func ResolveChannelID(provider, username string) (string, error) {
+	u := fmt.Sprintf("%s/1/channels/%s/%s", BaseURL, url.PathEscape(provider), url.PathEscape(username))
+	resp, err := httpClient.Get(u)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == 404 {
+		return "", fmt.Errorf("channel not found: %s/%s", provider, username)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("channel lookup failed: %d %s", resp.StatusCode, resp.Status)
+	}
+	var data struct {
+		Channel struct {
+			ID string `json:"_id"`
+		} `json:"channel"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		return "", err
+	}
+	if data.Channel.ID == "" {
+		return "", fmt.Errorf("channel lookup returned no id for %s/%s", provider, username)
+	}
+	return data.Channel.ID, nil
+}
+
+// FetchQueue ruft die öffentliche Queue mit dem Header Nightbot-Channel ab.
+func FetchQueue(channelID string) (RawQueue, error) {
+	req, err := http.NewRequest(http.MethodGet, BaseURL+"/1/song_requests/queue", nil)
+	if err != nil {
+		return RawQueue{}, err
+	}
+	req.Header.Set("Nightbot-Channel", channelID)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return RawQueue{}, err
+	}
+	defer resp.Body.Close()
+	if err := checkQueueResponse(resp); err != nil {
+		return RawQueue{}, err
+	}
+	var q RawQueue
+	if err := json.NewDecoder(resp.Body).Decode(&q); err != nil {
+		return RawQueue{}, err
+	}
+	return q, nil
 }
