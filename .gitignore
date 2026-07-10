@@ -1,2 +1,4 @@
 *.csv
 /dist
+/nightbot-scrape
+/nightbot-scrape-go
